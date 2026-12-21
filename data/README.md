@@ -1,13 +1,11 @@
-# Data
+# HDT datasets
 
-The public repository tracks lightweight item metadata and directory
-placeholders under `data/processed/`. Large replay buffers, similarity matrices,
-raw exports, and checkpoints are excluded from Git and must be obtained or
-prepared separately.
+Place the training and test replay buffers under `data/processed/` as shown
+below. The repository includes item tables and popularity lists. Supply the
+replay buffers and any required similarity matrices separately.
 
-See `data/processed/MANIFEST.md` for the expected files and config mapping.
-
-Expected processed layouts:
+See the [configuration table](processed/MANIFEST.md) for the filenames used
+by each experiment and the [data format](../docs/data.md) for required columns.
 
 ```text
 data/processed/reddit/
@@ -48,9 +46,3 @@ data/processed/lfmalbum/
     train_session_df_replay_buffer_nov3_user.df
     test_session_df_replay_buffer_nov_users_h3.df
 ```
-
-The layouts were cross-checked against the authors' original `HDT/data/...` and
-`HDT_lfm/data/...` research directories. Their presence in that audited local
-workspace does not mean the files are included in a public clone. Keep large
-data out of Git and distribute it separately with provenance, terms, and
-checksums.

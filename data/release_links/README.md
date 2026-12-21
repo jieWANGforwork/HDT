@@ -1,10 +1,4 @@
-# Release Links
+# Dataset files
 
-Record dataset and checkpoint download links here when the public release plan
-is finalized.
-
-Suggested files:
-
-- `datasets.md`
-- `checkpoints.md`
-- `checksums.md`
+Prepare the [dataset files](../README.md) for your selected configuration.
+The model reads replay buffers from the directory specified by `data.root`.

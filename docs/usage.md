@@ -1,36 +1,27 @@
-# Usage
+# Training and evaluation
 
-Install in editable mode:
+Follow the [installation instructions](../README.md) and prepare the
+[session data](data.md). Run the commands from the repository root.
 
-```bash
-pip install -e .
-```
-
-Run tests:
+## Training
 
 ```bash
-bash scripts/test.sh
-```
-
-Run real-data training/evaluation/inference:
-
-```bash
-MAX_STEPS=1 bash scripts/train.sh
-CHECKPOINT=checkpoints/reddit/hdt_multi_objective_1steps.pt MAX_BATCHES=1 bash scripts/eval.sh
-CHECKPOINT=checkpoints/reddit/hdt_multi_objective_1steps.pt bash scripts/infer.sh
-```
-
-For a full Reddit run, omit `MAX_STEPS` and `MAX_BATCHES`:
-
-```bash
+export CONFIG=configs/experiments/reddit_main.yaml
 bash scripts/train.sh
-CHECKPOINT=checkpoints/reddit/hdt_multi_objective_<N>steps.pt bash scripts/eval.sh
 ```
 
-Direct Python entry points:
+To use another dataset or the inter-session ablation, choose the matching
+[YAML file](../configs/experiments) before training.
+
+## Evaluation and inference
+
+Use the same configuration and specify a checkpoint from
+`training.checkpoint_dir`.
 
 ```bash
-PYTHONPATH=src python -m hdt.training.train --config configs/experiments/reddit_main.yaml
-PYTHONPATH=src python -m hdt.evaluation.evaluate --config configs/eval.yaml --checkpoint checkpoints/reddit/hdt_multi_objective_1steps.pt --max-batches 1
-PYTHONPATH=src python -m hdt.inference.infer --config configs/train.yaml --checkpoint checkpoints/reddit/hdt_multi_objective_1steps.pt --input "1,2,3"
+export CHECKPOINT=/path/to/checkpoint.pt
+bash scripts/eval.sh
+INPUT="1,2,3,4" TOP_K=10 bash scripts/infer.sh
 ```
+
+The item IDs in `INPUT` must use the dataset's item mapping.

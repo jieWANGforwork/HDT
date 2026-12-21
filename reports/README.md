@@ -1,9 +1,3 @@
 # Reports
 
-Use this directory for release and paper result summaries.
-
-Prepared folders:
-
-- `metrics/`
-- `tables/`
-- `figures/`
+Store metric exports in `metrics/`, tables in `tables/` and plots in `figures/`.
