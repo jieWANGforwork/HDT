@@ -67,6 +67,12 @@ def build_model(config: Dict[str, Any], device: torch.device | None = None) -> H
         variant=variant,
         num_heads=int(model_cfg.get("num_heads", model_cfg.get("n_head", 1))),
         action_embedding_source=str(model_cfg.get("action_embedding_source", "actions")),
+        goal_weight=float(model_cfg.get("goal_weight", 1.0)),
+        input_gain=float(model_cfg.get("input_gain", 1.0)),
+        init_std=float(model_cfg.get("init_std", 0.01)),
+        inter_scale=float(model_cfg.get("inter_scale", 1.0)),
+        novelty_scale=float(model_cfg.get("novelty_scale", 1.0)),
+        unexpected_scale=float(model_cfg.get("unexpected_scale", 1.0)),
     )
     return model.to(device)
 
@@ -77,6 +83,9 @@ def make_loader_args(config: Dict[str, Any]) -> SimpleNamespace:
     data_root = resolve_path(data_cfg.get("root", "data/processed/reddit"))
     return SimpleNamespace(
         data_path=str(data_root) + "/",
+        dataset=data_cfg.get("dataset"),
+        item_metadata=data_cfg.get("item_metadata", "item_data.csv"),
+        item_num=config.get("model", {}).get("item_num"),
         batch_size=int(training_cfg.get("batch_size", 200)),
         train_file=data_cfg.get("expected_train"),
         valid_file=data_cfg.get("expected_valid"),
@@ -89,9 +98,13 @@ def synthetic_batch(config: Dict[str, Any], device: torch.device) -> Dict[str, t
     training_cfg = config.get("training", {})
     batch_size = int(training_cfg.get("batch_size", 4))
     state_size = int(model_cfg.get("state_size", 20))
-    item_num = int(model_cfg.get("item_num", 100))
+    item_num = infer_item_num(config)
+    if not model_cfg.get("item_num"):
+        # A dry run over a real catalog needs only one session of logits.
+        batch_size = 1
     states = torch.randint(0, item_num, (batch_size, state_size), device=device)
-    actions = torch.randint(0, item_num, (batch_size, state_size), device=device)
+    final = torch.randint(0, item_num, (batch_size, 1), device=device)
+    actions = torch.cat((states[:, 1:], final), dim=1)
     user_change = torch.zeros(batch_size, 1, device=device)
     rewards = torch.rand(batch_size, 1, device=device)
     position_rewards = torch.rand(batch_size, state_size, device=device)

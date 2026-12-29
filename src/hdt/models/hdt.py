@@ -1,11 +1,14 @@
 from dataclasses import dataclass
-from typing import Dict, Optional
+from math import isfinite, sqrt
+from typing import Dict, NamedTuple, Optional
 
 import torch
 import torch.nn as nn
 
-from hdt.models.attention import MultiHeadAttention, MultiHeadAttentionCross, PositionwiseFeedForward
-from hdt.models.decision_transformer import DecisionTransformer, DecisionTransformerND2
+from hdt.models.attention import (
+    CausalBlock, MultiHeadAttention, MultiHeadAttentionCross, PositionwiseFeedForward, SelfAttention,
+)
+from hdt.models.decision_transformer import DecisionTransformer, IntraDT
 from hdt.utils import extract_axis_1
 
 
@@ -25,6 +28,17 @@ class TransformerVariant:
             "activation_function": self.activation_function,
             "dropout": self.dropout,
         }
+
+
+class HDTOutput(NamedTuple):
+    goal_logits: torch.Tensor
+    seq_logits: torch.Tensor
+    scores: Optional[torch.Tensor]
+    action_logits: torch.Tensor
+    targets: torch.Tensor
+    last: torch.Tensor
+    return_preds: torch.Tensor
+    return_targets: torch.Tensor
 
 
 class HDT(nn.Module):
@@ -48,6 +62,13 @@ class HDT(nn.Module):
         variant: Optional[TransformerVariant] = None,
         num_heads: int = 1,
         action_embedding_source: str = "actions",
+        *,
+        goal_weight: float = 1.0,
+        input_gain: float = 1.0,
+        init_std: float = 0.01,
+        inter_scale: float = 1.0,
+        novelty_scale: float = 1.0,
+        unexpected_scale: float = 1.0,
     ):
         super().__init__()
         if mode not in {"inter_only", "single_objective", "multi_objective"}:
@@ -61,9 +82,109 @@ class HDT(nn.Module):
         self.item_num = int(item_num)
         self.discount = discount
         self.device = device
-        self.action_embedding_source = action_embedding_source
+        # The source switch only applies to ablations. Eq. 9 always uses a_t.
+        self.action_embedding_source = "actions" if mode == "multi_objective" else action_embedding_source
+        variant = variant or TransformerVariant(embed_dim=hidden_size, n_head=num_heads, dropout=dropout)
+        if mode != "multi_objective":
+            self._init_ablation(variant, num_heads, dropout)
+            return
 
-        self.cos_sim = nn.CosineSimilarity(dim=-1, eps=1e-6)
+        if not all(isfinite(x) and x > 0 for x in (
+            input_gain, init_std, inter_scale, novelty_scale, unexpected_scale, goal_weight
+        )):
+            raise ValueError("HDT input, return and ranking scales must be finite and positive")
+        self.goal_weight = goal_weight
+        self.input_gain = input_gain
+        self.inter_scale = inter_scale
+        self.novelty_scale = novelty_scale
+        self.unexpected_scale = unexpected_scale
+        d = hidden_size
+        self.item = nn.Embedding(item_num + 1, d, padding_idx=item_num)
+        self.position = nn.Embedding(state_size, d)
+        self.encode_return = nn.Linear(1, d)
+        self.inter = SelfAttention(d, num_heads, dropout, causal=False)
+        self.inter_norm = nn.LayerNorm(d)
+        self.fuse = nn.Linear(2 * d, d)
+        self.drop = nn.Dropout(dropout)
+        self.sas = CausalBlock(d, num_heads, dropout, gpt=False)
+        self.novelty = nn.Linear(1, d)
+        self.time = nn.Embedding(state_size, d)
+        self.input_norm = nn.LayerNorm(d)
+        self.gpt = IntraDT(d, variant.n_head, variant.n_layer, dropout)
+        self.return_head = nn.Linear(d, 1)
+        self.action_head = nn.Linear(d, item_num)
+        self.goal_head = nn.Linear(d, item_num)
+        self.seq_head = nn.Linear(d, item_num)
+        for table in (self.item, self.position, self.time):
+            nn.init.normal_(table.weight, std=init_std)
+        with torch.no_grad():
+            self.item.weight[item_num].zero_()
+        self.register_buffer("steps", torch.arange(state_size), persistent=False)
+
+    def encode(self, states, previous, inter_return):
+        """Eqs. 3–6. Only completed sessions and the observed prefix enter the encoder."""
+        if states.ndim != 2 or not 0 < states.size(1) <= self.state_size:
+            raise ValueError("Expected a non-empty batch of right-padded session prefixes")
+        inter_return = inter_return.reshape(-1, 1) * self.inter_scale
+        pair = torch.stack((self.encode_return(inter_return), previous), dim=1)
+        r_goal, goal = self.inter_norm(pair + self.drop(self.inter(pair))).unbind(1)
+        items = self.item(states) * sqrt(self.hidden_size) * self.input_gain
+        combined = self.fuse(torch.cat((items, goal[:, None].expand_as(items)), dim=-1))
+        valid = states.ne(self.item_num)
+        x = self.drop(combined + self.position(self.steps[:states.size(1)]))
+        hidden = self.sas(x * valid.unsqueeze(-1), valid)
+        last = hidden[torch.arange(len(states), device=states.device), valid.sum(1) - 1]
+        return r_goal, goal, hidden, last
+
+    def intra(self, encoded, actions, novel, valid):
+        """Eqs. 9–13. The action token is the observed next item during training."""
+        r_goal, _, hidden, _ = encoded
+        tokens = torch.stack((
+            r_goal[:, None].expand_as(hidden),
+            self.novelty((novel * self.novelty_scale).unsqueeze(-1)),
+            hidden,
+            self.item(actions),
+        ), dim=2)
+        tokens = tokens + self.time(self.steps[:hidden.size(1)])[None, :, None]
+        return_state, action_state = self.gpt(self.drop(self.input_norm(tokens)), valid)
+        return self.return_head(return_state).squeeze(-1), action_state
+
+    def _fuse_scores(self, sequential, goal, rows=None):
+        """Section 2.5.1. Combine full-catalog probabilities after each softmax."""
+        goal_probs = goal.float().softmax(-1)
+        if rows is not None:
+            goal_probs = goal_probs[rows]
+        return sequential.float().softmax(-1) + self.goal_weight * goal_probs
+
+    def scores(self, states, previous, inter_return):
+        """Rank from the last real state and the inter-session goal, without IntraDT."""
+        _, goal, _, last = self.encode(states, previous, inter_return)
+        return self._fuse_scores(self.seq_head(last), self.goal_head(goal))
+
+    def _multi_forward(self, states, actions, previous, inter_return, unexpected, novel):
+        if unexpected is None or novel is None:
+            raise ValueError("Training requires intra-session return targets and novelty returns")
+        valid = states.ne(self.item_num)
+        encoded = self.encode(states, previous, inter_return)
+        _, goal, hidden, last = encoded
+        pred, action_state = self.intra(encoded, actions, novel, valid)
+        # Avoid projecting padding into the full item catalog. Ranking has no
+        # dependence on the auxiliary head, even in the batched forward API.
+        goal_logits = self.goal_head(goal)
+        seq_logits = self.seq_head(hidden[valid])
+        action_logits = self.action_head(action_state[valid])
+        scores = None
+        if not self.training:
+            rows = valid.nonzero(as_tuple=True)[0]
+            scores = self._fuse_scores(seq_logits, goal_logits, rows)
+        return HDTOutput(
+            goal_logits, seq_logits, scores, action_logits, actions[valid], last,
+            pred[valid], unexpected[valid] * self.unexpected_scale,
+        )
+
+    def _init_ablation(self, variant, num_heads, dropout):
+        """Keep the inter-only and single-objective variants separate from HDT."""
+        hidden_size, item_num, state_size = self.hidden_size, self.item_num, self.state_size
         self.item_embeddings = nn.Embedding(item_num + 1, hidden_size)
         nn.init.normal_(self.item_embeddings.weight, 0, 0.01)
         self.positional_embeddings = nn.Embedding(state_size, hidden_size)
@@ -85,22 +206,10 @@ class HDT(nn.Module):
         self.user_dt = MultiHeadAttentionCross(hidden_size, hidden_size, num_heads, 0)
         self.return_embeddings = nn.Embedding(state_size, hidden_size)
 
-        variant = variant or TransformerVariant(embed_dim=hidden_size, n_head=num_heads, dropout=dropout)
         variant_kwargs = variant.as_kwargs()
 
-        if mode == "single_objective":
+        if self.mode == "single_objective":
             self.session_dt = DecisionTransformer(
-                state_dim=1,
-                act_dim=item_num,
-                max_length=state_size,
-                max_ep_len=state_size,
-                hidden_size=hidden_size,
-                n_inner=4 * int(variant_kwargs["embed_dim"]),
-                predict_action=self.s_fc,
-                **variant_kwargs,
-            )
-        elif mode == "multi_objective":
-            self.session_dt = DecisionTransformerND2(
                 state_dim=1,
                 act_dim=item_num,
                 max_length=state_size,
@@ -114,10 +223,10 @@ class HDT(nn.Module):
             self.session_dt = None
 
     def init_hidden(self, batch_size: int) -> torch.Tensor:
-        return torch.zeros(batch_size, self.hidden_size, device=self.device)
+        return next(self.parameters()).new_zeros(batch_size, self.hidden_size)
 
     def mask_zeros(self, repr_tensor: torch.Tensor) -> torch.Tensor:
-        return torch.zeros_like(repr_tensor, device=self.device)
+        return torch.zeros_like(repr_tensor)
 
     def _user_state(
         self,
@@ -127,13 +236,6 @@ class HDT(nn.Module):
         user_reward = self.embed_user_reward(user_reward).unsqueeze(1)
         user_stacked_inputs = torch.cat((user_reward, action_state), dim=1)
         user_stacked_inputs = self.embed_ln(user_stacked_inputs)
-        if self.mode == "multi_objective":
-            attention_mask = torch.ones(
-                user_stacked_inputs.shape[:2],
-                dtype=torch.long,
-                device=user_stacked_inputs.device,
-            )
-            return self.session_dt.forward(user_stacked_inputs, attention_mask=attention_mask, type="inter")
         return self.user_dt(user_stacked_inputs, user_stacked_inputs)
 
     def _sequence_state(self, states: torch.Tensor, user_state: torch.Tensor, res_q: Optional[torch.Tensor] = None):
@@ -184,12 +286,16 @@ class HDT(nn.Module):
         actions = self._align_to_states(actions, states)
         poss_reward = self._align_to_states(poss_reward, states)
         poss_reward_nov = self._align_to_states(poss_reward_nov, states)
+        if self.mode == "multi_objective":
+            previous = action_state.squeeze(1) if action_state.ndim == 3 else action_state
+            previous = previous.detach().masked_fill(user_mask.reshape(-1, 1).bool(), 0)
+            return self._multi_forward(states, actions, previous, user_reward, poss_reward, poss_reward_nov)
+
         user_state_tokens = self._user_state(user_reward, action_state)
         user_state_vec = user_state_tokens[:, -1]
         user_preds = self.s_fc(user_state_vec)
 
-        res_q = action_state if self.mode == "multi_objective" and action_state.size(1) == self.state_size else None
-        ff_out, action_preds0, state_hidden, attention_mask = self._sequence_state(states, user_state_vec, res_q=res_q)
+        ff_out, action_preds0, state_hidden, attention_mask = self._sequence_state(states, user_state_vec)
         action_target = torch.clone(actions)
         action_preds0 = action_preds0.reshape(-1, self.item_num)[attention_mask.reshape(-1) > 0]
         action_target_masked = action_target.reshape(-1)[attention_mask.reshape(-1) > 0]
@@ -227,31 +333,3 @@ class HDT(nn.Module):
                 poss_reward_preds,
                 poss_reward_target,
             )
-
-        if poss_reward is None or poss_reward_nov is None:
-            raise ValueError("multi_objective mode requires poss_reward and poss_reward_nov")
-        poss_reward = poss_reward.unsqueeze(2)
-        poss_reward_nov = poss_reward_nov.unsqueeze(2)
-        state_preds, action_preds_nov, action_preds_div, return_div_preds, return_nov_preds = self.session_dt.forward(
-            ff_out,
-            action_embeddings,
-            poss_reward_nov,
-            user_state_tokens[:, 0],
-            timesteps,
-            attention_mask=attention_mask,
-            type="intra",
-        )
-        action_preds_nov = action_preds_nov.reshape(-1, self.item_num)[attention_mask.reshape(-1) > 0]
-        action_preds_div = action_preds_div.reshape(-1, self.item_num)[attention_mask.reshape(-1) > 0]
-        poss_reward_preds = return_div_preds.reshape(-1)[attention_mask.reshape(-1) > 0]
-        poss_reward_target = poss_reward.reshape(-1)[attention_mask.reshape(-1) > 0]
-        return (
-            user_preds,
-            action_preds0,
-            action_preds_nov,
-            action_preds_div,
-            action_target_masked,
-            state_hidden,
-            poss_reward_preds,
-            poss_reward_target,
-        )

@@ -2,6 +2,52 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
+class SelfAttention(nn.Module):
+    """InterDT attends to both tokens. Autoregressive blocks use a causal mask."""
+
+    def __init__(self, dim, heads, dropout, *, causal):
+        super().__init__()
+        if heads < 1 or dim % heads:
+            raise ValueError("hidden_size must be divisible by the number of attention heads")
+        self.heads = heads
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.out = nn.Linear(dim, dim)
+        self.causal = causal
+        self.dropout = dropout
+
+    def forward(self, x):
+        batch, length, dim = x.shape
+        q, k, v = self.qkv(x).view(batch, length, 3, self.heads, dim // self.heads).unbind(2)
+        # All padding is on the right, so no real causal query can see a padded key.
+        y = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+            is_causal=self.causal, dropout_p=self.dropout if self.training else 0.0,
+        )
+        return self.out(y.transpose(1, 2).reshape(batch, length, dim))
+
+
+class CausalBlock(nn.Module):
+    """Pre-normalized SASRec or GPT block with a length-dependent causal mask."""
+
+    def __init__(self, dim, heads, dropout, *, gpt):
+        super().__init__()
+        inner = 4 * dim if gpt else dim
+        self.norm = nn.LayerNorm(dim)
+        self.attn = SelfAttention(dim, heads, dropout, causal=True)
+        self.drop = nn.Dropout(dropout)
+        self.ff = nn.Sequential(
+            nn.LayerNorm(dim), nn.Linear(dim, inner),
+            nn.GELU() if gpt else nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(inner, dim), nn.Dropout(dropout),
+        )
+        self.final = nn.LayerNorm(dim)
+
+    def forward(self, x, valid):
+        h = x + self.drop(self.attn(self.norm(x)))
+        return self.final(h + self.ff(h)) * valid.unsqueeze(-1)
+
+
 def maxk_pool1d_var(x, dim, k, lengths):
     results = list()
     lengths = list(lengths.cpu().numpy())
